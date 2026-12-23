@@ -17,7 +17,8 @@
 //! (the bypass). `>` is reserved for future statuses/asides.
 //!
 //! Storage: one `turso` DB per server (`<db_dir>/<guild_id>.db`) + a global DB.
-//! The module is a CATCH-ALL: it sees every message and parses `!rp` itself.
+//! Registers `rp` with `alert_on_unknown_command` so it still receives every
+//! plain message (for proxying) and handles `rp` via the engine's `chat.command`.
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
@@ -58,7 +59,6 @@ const DM_DB: &str = "_dm";
 
 #[derive(Debug, Clone)]
 struct Settings {
-    command_flag: String,
     db_dir: String,
     /// The authoritative per-module ban record. Entries are keyed per guild:
     /// `{ "<guild_id>": { "<user>": {user,key,by,reason,at} } }`. The engine
@@ -85,11 +85,6 @@ fn ensure_defaults() -> Settings {
         .and_then(|m| m.as_object())
         .cloned()
         .unwrap_or_default();
-    let command_flag = ms
-        .get("command_flag")
-        .and_then(|v| v.as_str())
-        .unwrap_or(DEFAULT_FLAG)
-        .to_string();
     let db_dir = ms
         .get("db_dir")
         .and_then(|v| v.as_str())
@@ -122,8 +117,6 @@ fn ensure_defaults() -> Settings {
                 .or_insert_with(|| serde_json::json!({}))
                 .as_object_mut()
             {
-                ms.entry("command_flag".to_string())
-                    .or_insert_with(|| serde_json::json!(command_flag));
                 ms.entry("db_dir".to_string())
                     .or_insert_with(|| serde_json::json!(db_dir));
                 ms.entry("bans_path".to_string())
@@ -139,7 +132,6 @@ fn ensure_defaults() -> Settings {
         }
     }
     Settings {
-        command_flag,
         db_dir,
         bans_path,
         state_db_dir,
@@ -163,25 +155,6 @@ fn expand_tilde(path: &str) -> String {
 }
 
 // ── pure helpers (unit-tested) ──────────────────────────────────────────────
-
-/// Parse the args after `!rp` from a raw chat message, or `None` if the message
-/// is not a `!rp` command. `flag` is the command sigil ("!"), `name` the command
-/// ("rp"); the name must match as a whole word ("!rpx" does not count).
-fn parse_rp_args(raw: &str, flag: &str, name: &str) -> Option<String> {
-    let t = raw.trim_start();
-    let rest = t.strip_prefix(flag)?;
-    let after = rest.trim_start();
-    let head = after.get(..name.len())?;
-    if !head.eq_ignore_ascii_case(name) {
-        return None;
-    }
-    let tail = &after[name.len()..];
-    match tail.chars().next() {
-        None => Some(String::new()),
-        Some(c) if c.is_whitespace() => Some(tail.trim().to_string()),
-        _ => None,
-    }
-}
 
 /// The RP bypass: a message whose whole (trimmed) text is wrapped in `||…||`
 /// spoiler tags is posted normally, not proxied.
@@ -1251,7 +1224,10 @@ async fn send_container(write: &Arc<AsyncMutex<WsWriteHalf>>, c: ContainerForEng
     }
 }
 
-async fn register_catch_all(write: &Arc<AsyncMutex<WsWriteHalf>>, id: &Arc<AsyncMutex<EngineIdentity>>) {
+async fn register_commands(
+    write: &Arc<AsyncMutex<WsWriteHalf>>,
+    id: &Arc<AsyncMutex<EngineIdentity>>,
+) {
     let id = id.lock().await.clone();
     let c = ContainerForEngine {
         version: 3,
@@ -1259,12 +1235,18 @@ async fn register_catch_all(write: &Arc<AsyncMutex<WsWriteHalf>>, id: &Arc<Async
         module_name: id.module,
         module_instance_uuid7: id.instance,
         payload: Some(EnginePayload::Commands(Commands {
-            commands: vec![],
-            alert_on_unknown_command: false,
+            commands: vec![Command {
+                command_name: RP_COMMAND.to_string(),
+                command_flag: String::new(),
+                command_description: "roleplay character proxying and character sheets".to_string(),
+                command_flags: vec![],
+                raw_args: String::new(),
+            }],
+            alert_on_unknown_command: true,
         })),
     };
     send_container(write, c).await;
-    info!("registered as a catch-all (parses !rp itself)");
+    info!("registered {} command (+ unknown-command alerts / plain messages)", RP_COMMAND);
 }
 
 /// Build a base SendToPlatforms (actor = the Discord author).
@@ -1752,6 +1734,12 @@ async fn handle_command(
     let mut out: Vec<ContainerForEngine> = Vec::new();
     let user = chat.user_uuid7.clone();
     let channel = chat.channel_id.clone();
+    let command_flag = chat
+        .command
+        .as_ref()
+        .map(|c| c.command_flag.as_str())
+        .filter(|f| !f.is_empty())
+        .unwrap_or(DEFAULT_FLAG);
 
     // A macro (not a closure) so it does not borrow `out` for its lifetime —
     // the function returns `out` at the end.
@@ -1765,7 +1753,7 @@ async fn handle_command(
         RpCmd::Help => {
             push!(format!(
                 "RP: `{f}rp possess <char>` · `{f}rp start`/`stop` · `{f}rp create <char>` (attach an image for the avatar) · `{f}rp <char> set color=… pronouns=… bio=… tags=… group=… global=true` · `{f}rp <char> sheet` · `{f}rp list` · `{f}rp <char> delete` · `{f}rp detailed on`/`off` · `{f}rp event add <text> [--target self|all|any] [--effect <key>=<±n>]` / `{f}rp event` / `list` / `del <id>` / `chance <0-100>`",
-                f = DEFAULT_FLAG
+                f = command_flag
             ));
         }
         RpCmd::List => {
@@ -1781,7 +1769,7 @@ async fn handle_command(
                 }
             }
             let msg = if names.is_empty() {
-                "You have no characters yet. `!rp create <name>` to make one.".to_string()
+                format!("You have no characters yet. `{command_flag}rp create <name>` to make one.")
             } else {
                 format!("Your characters: {}", names.join(", "))
             };
@@ -1798,7 +1786,7 @@ async fn handle_command(
                 Ok(s) => match s.create_character(&user, &name, avatar.as_deref()).await {
                     Ok(()) => push!(match avatar {
                         Some(_) => format!("Created `{name}` with an avatar."),
-                        None => format!("Created `{name}`. Add an avatar with `!rp {name} avatar` + an image."),
+                        None => format!("Created `{name}`. Add an avatar with `{command_flag}rp {name} avatar` + an image."),
                     }),
                     Err(e) => push!(format!("Could not create `{name}`: {e}")),
                 },
@@ -1940,7 +1928,7 @@ async fn handle_command(
             push!(if started {
                 format!("Now speaking as `{name}`.")
             } else {
-                format!("Possessing `{name}`. `!rp start` to begin.")
+                format!("Possessing `{name}`. `{command_flag}rp start` to begin.")
             });
         }
         RpCmd::Start => {
@@ -1948,7 +1936,7 @@ async fn handle_command(
                 .await
                 .map(|(c, _)| c);
             let Some(name) = possessed else {
-                push!("Pick a character first: `!rp possess <char>`.".to_string());
+                push!(format!("Pick a character first: `{command_flag}rp possess <char>`."));
                 return out;
             };
             if !stores.character_exists_any(guild, &user, &name).await {
@@ -1959,7 +1947,7 @@ async fn handle_command(
                 let _ = s.set_possession(&user, &channel, &name, true).await;
             }
             sent_avatars.clear();
-            push!(format!("Started — your messages now post as `{name}`. `!rp stop` to end."));
+            push!(format!("Started — your messages now post as `{name}`. `{command_flag}rp stop` to end."));
         }
         RpCmd::Stop => {
             if let Some((name, _)) = possession_of(stores, guild, &user, &channel).await {
@@ -2004,7 +1992,7 @@ async fn handle_command(
                 Err(_) => Vec::new(),
             };
             if events.is_empty() {
-                push!("No events in the pool yet. `!rp event add <text>` to add one.".to_string());
+                push!(format!("No events in the pool yet. `{command_flag}rp event add <text>` to add one."));
             } else {
                 let lines: Vec<String> = events
                     .iter()
@@ -2048,7 +2036,7 @@ async fn handle_command(
         RpCmd::EventDraw(explicit) => {
             match draw_event(id, chat, stores, state_db_dir, guild, &channel, explicit.as_deref(), None).await {
                 Some(c) => out.push(c),
-                None => push!("No events in the pool yet. `!rp event add <text>` to add one.".to_string()),
+                None => push!(format!("No events in the pool yet. `{command_flag}rp event add <text>` to add one.")),
             }
         }
         RpCmd::EventChance(pct) => match stores.guild(guild).await {
@@ -2066,7 +2054,7 @@ async fn handle_command(
             }
             let target = normalize_ban_user(&user);
             if target.is_empty() {
-                push!("Usage: `!rp ban <user> [reason]`.".to_string());
+                push!(format!("Usage: `{command_flag}rp ban <user> [reason]`."));
                 return out;
             }
             let mut map = load_bans(&stores.bans_path);
@@ -2181,7 +2169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut stores = Stores::new_with_bans(settings.db_dir.clone(), settings.bans_path.clone());
         let mut sent_avatars: HashSet<String> = HashSet::new();
         loop {
-            register_catch_all(&write_for_task, &identity_for_task).await;
+            register_commands(&write_for_task, &identity_for_task).await;
             // Announce our current bans as soon as we (re)connect, so the engine
             // never has to wait for the first refresh tick to learn them.
             {
@@ -2234,7 +2222,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(chat) = &process.raw_message {
                             for c in handle_message(
                                 &id, chat, &mut stores, &mut sent_avatars,
-                                &settings.command_flag, &settings.state_db_dir,
+                                &settings.state_db_dir,
                             )
                             .await
                             {
@@ -2314,7 +2302,6 @@ async fn handle_message(
     chat: &ChatMessage,
     stores: &mut Stores,
     sent_avatars: &mut HashSet<String>,
-    command_flag: &str,
     state_db_dir: &str,
 ) -> Vec<ContainerForEngine> {
     if chat.platform != "discord" || chat.user_uuid7.is_empty() {
@@ -2342,12 +2329,30 @@ async fn handle_message(
         return Vec::new();
     }
 
-    // A `!rp` command (parsed here — the module is a catch-all, not a command owner).
-    if let Some(args) = parse_rp_args(&chat.raw_message, command_flag, RP_COMMAND) {
-        if let Some(cmd) = parse_rp_command(&args) {
-            return handle_command(id, chat, stores, sent_avatars, &guild_key, state_db_dir, cmd).await;
+    // A routed `rp` command (the engine attached `chat.command`).
+    if let Some(engine_cmd) = &chat.command {
+        if !engine_cmd.command_name.eq_ignore_ascii_case(RP_COMMAND) {
+            return Vec::new();
         }
-        // `!rp detailed` with a missing/unparseable argument gets a usage line.
+        let command_flag = if engine_cmd.command_flag.is_empty() {
+            DEFAULT_FLAG
+        } else {
+            engine_cmd.command_flag.as_str()
+        };
+        let args = engine_cmd.raw_args.trim();
+        if let Some(cmd) = parse_rp_command(args) {
+            return handle_command(
+                id,
+                chat,
+                stores,
+                sent_avatars,
+                &guild_key,
+                state_db_dir,
+                cmd,
+            )
+            .await;
+        }
+        // `rp detailed` with a missing/unparseable argument gets a usage line.
         if args
             .split_whitespace()
             .next()
@@ -2360,7 +2365,7 @@ async fn handle_message(
                 format!("Usage: `{command_flag}rp detailed on|off`."),
             )];
         }
-        // `!rp event …` with a malformed argument gets a usage line.
+        // `rp event …` with a malformed argument gets a usage line.
         if args
             .split_whitespace()
             .next()
@@ -2474,17 +2479,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_rp_only_as_a_whole_word() {
-        assert_eq!(parse_rp_args("!rp start", "!", "rp").as_deref(), Some("start"));
-        assert_eq!(parse_rp_args("!rp", "!", "rp").as_deref(), Some(""));
-        assert_eq!(parse_rp_args("  !rp   possess alice ", "!", "rp").as_deref(), Some("possess alice"));
-        assert_eq!(parse_rp_args("!RP Start", "!", "rp").as_deref(), Some("Start"));
-        assert!(parse_rp_args("!rpx", "!", "rp").is_none());
-        assert!(parse_rp_args("hello", "!", "rp").is_none());
-        assert!(parse_rp_args("rp start", "!", "rp").is_none());
-    }
-
-    #[test]
     fn spoiler_bypass_requires_the_whole_message() {
         assert!(is_spoiler_bypass("||hi||"));
         assert!(is_spoiler_bypass("  ||hi there||  "));
@@ -2594,12 +2588,26 @@ mod tests {
             r#"{{"id":"{msg_id}","guild_id":"{guild}","channel_id":"{channel}","content":{}}}"#,
             serde_json::to_string(text).unwrap()
         );
+        let command = text.trim_start().strip_prefix('!').and_then(|rest| {
+            let rest = rest.trim_start();
+            let head = rest.get(..RP_COMMAND.len())?;
+            let tail = &rest[RP_COMMAND.len()..];
+            (head.eq_ignore_ascii_case(RP_COMMAND)
+                && (tail.is_empty() || tail.starts_with(char::is_whitespace)))
+                .then(|| Command {
+                    command_name: RP_COMMAND.to_string(),
+                    command_flag: "!".to_string(),
+                    command_description: String::new(),
+                    command_flags: vec![],
+                    raw_args: tail.trim_start().to_string(),
+                })
+        });
         ChatMessage {
             platform: "discord".into(),
             raw_data: raw.into_bytes(),
             raw_message: text.into(),
             user_uuid7: user.into(),
-            command: None,
+            command,
             user_data: Some(UserData {
                 username: user.into(),
                 ..Default::default()
@@ -2642,13 +2650,13 @@ mod tests {
             discord_msg(user, channel, guild, &format!("m{n}"), text)
         };
         // 1. create
-        let out = handle_message(&id, &say("!rp create Alice"), &mut stores, &mut sent, "!", "").await;
+        let out = handle_message(&id, &say("!rp create Alice"), &mut stores, &mut sent, "").await;
         assert_eq!(sends(&out).len(), 1);
         assert!(sends(&out)[0].msg.contains("Created `Alice`"), "{}", sends(&out)[0].msg);
         assert!(stores.character_exists_any(guild, user, "Alice").await);
 
         // 2. possess
-        let out = handle_message(&id, &say("!rp possess Alice"), &mut stores, &mut sent, "!", "").await;
+        let out = handle_message(&id, &say("!rp possess Alice"), &mut stores, &mut sent, "").await;
         assert!(sends(&out)[0].msg.contains("Possessing `Alice`"));
         assert_eq!(
             possession_of(&mut stores, guild, user, channel).await,
@@ -2656,10 +2664,10 @@ mod tests {
         );
 
         // 3. a normal message while NOT started → nothing proxied
-        assert!(handle_message(&id, &say("hello"), &mut stores, &mut sent, "!", "").await.is_empty());
+        assert!(handle_message(&id, &say("hello"), &mut stores, &mut sent, "").await.is_empty());
 
         // 4. start
-        let out = handle_message(&id, &say("!rp start"), &mut stores, &mut sent, "!", "").await;
+        let out = handle_message(&id, &say("!rp start"), &mut stores, &mut sent, "").await;
         assert!(sends(&out)[0].msg.contains("Started"));
         assert_eq!(
             possession_of(&mut stores, guild, user, channel).await,
@@ -2667,7 +2675,7 @@ mod tests {
         );
 
         // 5. a normal message while started → a PROXY send that deletes the trigger
-        let out = handle_message(&id, &say("hello world"), &mut stores, &mut sent, "!", "").await;
+        let out = handle_message(&id, &say("hello world"), &mut stores, &mut sent, "").await;
         let s = sends(&out);
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].msg, "hello world");
@@ -2681,40 +2689,40 @@ mod tests {
 
         // 6. a whole-message spoiler → bypassed (nothing sent)
         assert!(
-            handle_message(&id, &say("||out of character||"), &mut stores, &mut sent, "!", "")
+            handle_message(&id, &say("||out of character||"), &mut stores, &mut sent, "")
                 .await
                 .is_empty(),
             "a spoilered message posts normally, so we emit nothing"
         );
 
         // 7. list
-        let out = handle_message(&id, &say("!rp list"), &mut stores, &mut sent, "!", "").await;
+        let out = handle_message(&id, &say("!rp list"), &mut stores, &mut sent, "").await;
         assert!(sends(&out)[0].msg.contains("Alice"));
 
         // 8. stop → messages post normally again
-        let out = handle_message(&id, &say("!rp stop"), &mut stores, &mut sent, "!", "").await;
+        let out = handle_message(&id, &say("!rp stop"), &mut stores, &mut sent, "").await;
         assert!(sends(&out)[0].msg.contains("Stopped"));
-        assert!(handle_message(&id, &say("back to normal"), &mut stores, &mut sent, "!", "").await.is_empty());
+        assert!(handle_message(&id, &say("back to normal"), &mut stores, &mut sent, "").await.is_empty());
 
         // 9. set global=true → the character moves to the global DB, still usable
-        let out = handle_message(&id, &say("!rp Alice set global=true"), &mut stores, &mut sent, "!", "").await;
+        let out = handle_message(&id, &say("!rp Alice set global=true"), &mut stores, &mut sent, "").await;
         assert!(sends(&out)[0].msg.contains("now global"));
         assert!(stores.character_exists_any(guild, user, "Alice").await);
-        handle_message(&id, &say("!rp possess Alice"), &mut stores, &mut sent, "!", "").await;
-        handle_message(&id, &say("!rp start"), &mut stores, &mut sent, "!", "").await;
-        let out = handle_message(&id, &say("hi again"), &mut stores, &mut sent, "!", "").await;
+        handle_message(&id, &say("!rp possess Alice"), &mut stores, &mut sent, "").await;
+        handle_message(&id, &say("!rp start"), &mut stores, &mut sent, "").await;
+        let out = handle_message(&id, &say("hi again"), &mut stores, &mut sent, "").await;
         assert_eq!(sends(&out)[0].proxy.as_ref().unwrap().display_name, "Alice");
 
         // 10. delete
-        handle_message(&id, &say("!rp stop"), &mut stores, &mut sent, "!", "").await;
-        let out = handle_message(&id, &say("!rp delete Alice"), &mut stores, &mut sent, "!", "").await;
+        handle_message(&id, &say("!rp stop"), &mut stores, &mut sent, "").await;
+        let out = handle_message(&id, &say("!rp delete Alice"), &mut stores, &mut sent, "").await;
         assert!(sends(&out)[0].msg.contains("Deleted"));
         assert!(!stores.character_exists_any(guild, user, "Alice").await);
 
         // 11. commands are ignored for non-discord platforms
         let mut non = discord_msg(user, channel, guild, "z", "!rp start");
         non.platform = "twitch".into();
-        assert!(handle_message(&id, &non, &mut stores, &mut sent, "!", "").await.is_empty());
+        assert!(handle_message(&id, &non, &mut stores, &mut sent, "").await.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2767,7 +2775,7 @@ mod tests {
             n += 1;
             discord_msg(user, channel, guild, &format!("m{n}"), text)
         };
-        handle_message(&id, &say("!rp create Alice"), &mut stores, &mut sent, "!", "").await;
+        handle_message(&id, &say("!rp create Alice"), &mut stores, &mut sent, "").await;
 
         // Identity fields, including the `colour` alias.
         for line in [
@@ -2777,13 +2785,13 @@ mod tests {
             "!rp Alice set tags=brave, kind",
             "!rp Alice set group=Party",
         ] {
-            let out = handle_message(&id, &say(line), &mut stores, &mut sent, "!", "").await;
+            let out = handle_message(&id, &say(line), &mut stores, &mut sent, "").await;
             assert!(sends(&out)[0].msg.contains("Set"), "{line} -> {}", sends(&out)[0].msg);
         }
 
         // The sheet renders them (both `Alice sheet` and `sheet Alice` forms).
         for line in ["!rp Alice sheet", "!rp sheet Alice"] {
-            let out = handle_message(&id, &say(line), &mut stores, &mut sent, "!", "").await;
+            let out = handle_message(&id, &say(line), &mut stores, &mut sent, "").await;
             let msg = &sends(&out)[0].msg;
             assert!(
                 msg.contains("Alice")
@@ -2796,13 +2804,13 @@ mod tests {
         }
 
         // Missing character: reported, never a panic.
-        let out = handle_message(&id, &say("!rp Ghost set bio=x"), &mut stores, &mut sent, "!", "").await;
+        let out = handle_message(&id, &say("!rp Ghost set bio=x"), &mut stores, &mut sent, "").await;
         assert!(sends(&out)[0].msg.contains("No character"));
-        let out = handle_message(&id, &say("!rp Ghost sheet"), &mut stores, &mut sent, "!", "").await;
+        let out = handle_message(&id, &say("!rp Ghost sheet"), &mut stores, &mut sent, "").await;
         assert!(sends(&out)[0].msg.contains("No character"));
 
         // An unknown setting key suggests the valid ones.
-        let out = handle_message(&id, &say("!rp Alice set nope=1"), &mut stores, &mut sent, "!", "").await;
+        let out = handle_message(&id, &say("!rp Alice set nope=1"), &mut stores, &mut sent, "").await;
         assert!(sends(&out)[0].msg.contains("Unknown setting"), "{}", sends(&out)[0].msg);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2871,12 +2879,12 @@ mod tests {
             discord_msg(user, channel, guild, &format!("m{n}"), text)
         };
 
-        handle_message(&id, &say("!rp create Alice"), &mut stores, &mut sent, "!", &state_str).await;
-        handle_message(&id, &say("!rp possess Alice"), &mut stores, &mut sent, "!", &state_str).await;
-        handle_message(&id, &say("!rp start"), &mut stores, &mut sent, "!", &state_str).await;
+        handle_message(&id, &say("!rp create Alice"), &mut stores, &mut sent, &state_str).await;
+        handle_message(&id, &say("!rp possess Alice"), &mut stores, &mut sent, &state_str).await;
+        handle_message(&id, &say("!rp start"), &mut stores, &mut sent, &state_str).await;
 
         // Turn detailed on for the channel.
-        let out = handle_message(&id, &say("!rp detailed on"), &mut stores, &mut sent, "!", &state_str).await;
+        let out = handle_message(&id, &say("!rp detailed on"), &mut stores, &mut sent, &state_str).await;
         assert!(
             sends(&out)[0].msg.contains("Detailed status is now on"),
             "{}",
@@ -2885,12 +2893,12 @@ mod tests {
         assert!(stores.guild(guild).await.unwrap().detailed(guild, channel).await);
 
         // A missing/unparseable argument yields a usage line.
-        let out = handle_message(&id, &say("!rp detailed maybe"), &mut stores, &mut sent, "!", &state_str).await;
+        let out = handle_message(&id, &say("!rp detailed maybe"), &mut stores, &mut sent, &state_str).await;
         assert!(sends(&out)[0].msg.contains("Usage"), "{}", sends(&out)[0].msg);
 
         // First proxied message: no prior snapshot → just the turn number.
         seed_state(&state_str, guild, "Alice", &[("vitals", "HP", "20"), ("vitals", "Stamina", "6")]).await;
-        let out = handle_message(&id, &say("hello world"), &mut stores, &mut sent, "!", &state_str).await;
+        let out = handle_message(&id, &say("hello world"), &mut stores, &mut sent, &state_str).await;
         let s = sends(&out);
         assert_eq!(s.len(), 2, "expected a proxy + a status send");
         assert!(s[0].proxy.is_some());
@@ -2903,16 +2911,16 @@ mod tests {
 
         // Second proxied message: stats changed → signed deltas, turn bumped.
         seed_state(&state_str, guild, "Alice", &[("vitals", "HP", "18"), ("vitals", "Stamina", "7")]).await;
-        let out = handle_message(&id, &say("hello again"), &mut stores, &mut sent, "!", &state_str).await;
+        let out = handle_message(&id, &say("hello again"), &mut stores, &mut sent, &state_str).await;
         let s = sends(&out);
         assert_eq!(s.len(), 2);
         assert!(s[1].proxy.is_none());
         assert_eq!(s[1].msg, "-# Turn 2 · HP 18 (-2) · Stamina 7 (+1)");
 
         // Turning it off stops the status; only the proxy remains.
-        let out = handle_message(&id, &say("!rp detailed off"), &mut stores, &mut sent, "!", &state_str).await;
+        let out = handle_message(&id, &say("!rp detailed off"), &mut stores, &mut sent, &state_str).await;
         assert!(sends(&out)[0].msg.contains("Detailed status is now off"));
-        let out = handle_message(&id, &say("hello once more"), &mut stores, &mut sent, "!", &state_str).await;
+        let out = handle_message(&id, &say("hello once more"), &mut stores, &mut sent, &state_str).await;
         assert_eq!(sends(&out).len(), 1, "detailed off → no status send");
         assert!(sends(&out)[0].proxy.is_some());
 
@@ -2940,7 +2948,7 @@ mod tests {
             ("s", "!rp start".to_string()),
         ] {
             let m = discord_msg(user, channel, guild, mid, &text);
-            handle_message(id, &m, stores, sent, "!", state_str).await;
+            handle_message(id, &m, stores, sent, state_str).await;
         }
     }
 
@@ -3113,11 +3121,11 @@ mod tests {
             "e1",
             "!rp event add A hidden trap springs! --target self --effect gp=-5",
         );
-        let out = handle_message(&id, &add, &mut stores, &mut sent, "!", &state_str).await;
+        let out = handle_message(&id, &add, &mut stores, &mut sent, &state_str).await;
         assert!(sends(&out)[0].msg.contains("Added event"), "{}", sends(&out)[0].msg);
 
         let draw = discord_msg(user, channel, guild, "e2", "!rp event");
-        let out = handle_message(&id, &draw, &mut stores, &mut sent, "!", &state_str).await;
+        let out = handle_message(&id, &draw, &mut stores, &mut sent, &state_str).await;
         let s = sends(&out);
         assert_eq!(s.len(), 1);
         assert!(s[0].proxy.is_none(), "narration is a plain bot send");
@@ -3151,9 +3159,9 @@ mod tests {
         seed_stat(&state_str, guild, "Bob", "vitals", "gp", "8").await;
 
         let add = discord_msg("u1", channel, guild, "e1", "!rp event add The floor gives way --target all --effect gp=-5");
-        handle_message(&id, &add, &mut stores, &mut sent, "!", &state_str).await;
+        handle_message(&id, &add, &mut stores, &mut sent, &state_str).await;
         let draw = discord_msg("u1", channel, guild, "e2", "!rp event");
-        let out = handle_message(&id, &draw, &mut stores, &mut sent, "!", &state_str).await;
+        let out = handle_message(&id, &draw, &mut stores, &mut sent, &state_str).await;
         let msg = &sends(&out)[0].msg;
         assert!(msg.contains("Alice: gp -5"), "{msg}");
         assert!(msg.contains("Bob: gp -5"), "{msg}");
@@ -3180,9 +3188,9 @@ mod tests {
         seed_stat(&state_str, guild, "Alice", "vitals", "gp", "10").await;
 
         let add = discord_msg(user, channel, guild, "e1", "!rp event add A chill wind passes through.");
-        handle_message(&id, &add, &mut stores, &mut sent, "!", &state_str).await;
+        handle_message(&id, &add, &mut stores, &mut sent, &state_str).await;
         let draw = discord_msg(user, channel, guild, "e2", "!rp event");
-        let out = handle_message(&id, &draw, &mut stores, &mut sent, "!", &state_str).await;
+        let out = handle_message(&id, &draw, &mut stores, &mut sent, &state_str).await;
         let s = sends(&out);
         assert_eq!(s.len(), 1);
         assert!(s[0].msg.contains("**A chill wind passes through.**"), "{}", s[0].msg);
@@ -3210,9 +3218,9 @@ mod tests {
         seed_constraint(&state_str, guild, "gp", 0.0, 6.0).await;
 
         let add = discord_msg(user, channel, guild, "e1", "!rp event add You are drained --target self --effect gp=-100");
-        handle_message(&id, &add, &mut stores, &mut sent, "!", &state_str).await;
+        handle_message(&id, &add, &mut stores, &mut sent, &state_str).await;
         let draw = discord_msg(user, channel, guild, "e2", "!rp event");
-        let out = handle_message(&id, &draw, &mut stores, &mut sent, "!", &state_str).await;
+        let out = handle_message(&id, &draw, &mut stores, &mut sent, &state_str).await;
         // The applied delta is the CLAMPED one (10 → 0).
         assert!(sends(&out)[0].msg.contains("Alice: gp -10"), "{}", sends(&out)[0].msg);
         assert_eq!(read_stat_json(&state_str, guild, "Alice", "gp").await.as_deref(), Some("0"));
@@ -3297,7 +3305,6 @@ mod tests {
             &mod_chat(user, channel, guild, "m1", "!rp ban @badguy spam"),
             &mut stores,
             &mut sent,
-            "!",
             "",
         )
         .await;
@@ -3329,7 +3336,6 @@ mod tests {
             &discord_msg("badguy", channel, guild, "m2", "!rp list"),
             &mut stores,
             &mut sent,
-            "!",
             "",
         )
         .await;
@@ -3342,7 +3348,7 @@ mod tests {
             username: "someone".into(),
             ..Default::default()
         });
-        let out = handle_message(&id, &norm, &mut stores, &mut sent, "!", "").await;
+        let out = handle_message(&id, &norm, &mut stores, &mut sent, "").await;
         assert!(sends(&out)[0].msg.contains("Only moderators"));
 
         // Unban clears the record and the local gate.
@@ -3351,7 +3357,6 @@ mod tests {
             &mod_chat(user, channel, guild, "m4", "!rp unban badguy"),
             &mut stores,
             &mut sent,
-            "!",
             "",
         )
         .await;
@@ -3364,7 +3369,6 @@ mod tests {
             &discord_msg("badguy", channel, guild, "m5", "!rp list"),
             &mut stores,
             &mut sent,
-            "!",
             "",
         )
         .await;
@@ -3389,7 +3393,6 @@ mod tests {
             &mod_chat("mod1", "c1", "guildA", "a1", "!rp ban badguy"),
             &mut stores,
             &mut sent,
-            "!",
             "",
         )
         .await;
@@ -3399,7 +3402,6 @@ mod tests {
             &discord_msg("badguy", "c1", "guildA", "a2", "!rp list"),
             &mut stores,
             &mut sent,
-            "!",
             "",
         )
         .await
@@ -3412,7 +3414,6 @@ mod tests {
                     &discord_msg("badguy", "c2", "guildB", "b1", "!rp list"),
                     &mut stores,
                     &mut sent,
-                    "!",
                     "",
                 )
                 .await

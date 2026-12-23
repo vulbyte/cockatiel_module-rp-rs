@@ -42,6 +42,6 @@ are gitignored.
 
 ## Config (`module_specific`)
 
-- `command_flag` — the command sigil (default `!`).
+- The command prefix is owned globally by the engine (`command_token`); modules do not configure `command_flag`.
 - `db_dir` — where the per-server DB files live (default `~/.cockatiel/rp`).
 - `reconnect_base_secs` / `reconnect_max_secs` — engine reconnect backoff.
